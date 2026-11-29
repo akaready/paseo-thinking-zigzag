@@ -44,24 +44,44 @@ function startsWork(item: Entry["item"]) {
 }
 
 /**
+ * Whether `entry` begins new work straight after a finished reply, going by the entries alone.
+ * Claude ends a message that leads to more work with a tool call, so a thought or a different
+ * message directly after a message means the agent had stopped and something set it off again.
+ */
+function followsReply(before: Entry, entry: Entry) {
+  const [reply, next] = [before.item, entry.item];
+  if (entry.provider !== "claude" || reply.type !== "assistant_message") return false;
+  if (!reply.messageId || !reply.text.trim()) return false;
+  if (next.type === "reasoning") return true;
+  return next.type === "assistant_message" && !!next.messageId && next.messageId !== reply.messageId;
+}
+
+/**
  * For each entry, whether it starts a turn. A user message always does in the chat, and so does
  * the entry after it. The agent also starts turns on its own, when a background task or subagent
- * finishes, which only the turn ID shows. Paseo leaves some entries out of every turn, such as the
+ * finishes, which the turn ID shows. Paseo leaves some entries out of every turn, such as the
  * word that a background task finished: one that sets the agent to work goes with the turn after
- * it, any other with the turn before it, so that no such entry joins two turns into one. Entries
- * from a host that sends no turn IDs run until the next one that sets the agent to work.
+ * it, any other with the turn before it, so that no such entry joins two turns into one.
+ *
+ * Turn IDs last only until the host restarts: history it reads back from the provider has none,
+ * and neither do entries from an older host. Those turns run until the next entry that sets the
+ * agent to work, or that follows a finished reply. Guessing a turn too many only leaves an
+ * earlier message in the chat, where guessing one too few would fold a finished reply.
  */
 function turnStarts(entries: Entry[]) {
   const turns = entries.map((entry) => entry.turnId);
   for (let index = 1; index < turns.length; index += 1) {
     if (turns[index] === undefined && !startsWork(entries[index]!.item)) turns[index] = turns[index - 1];
   }
-  for (let index = turns.length - 2; index >= 0; index -= 1) turns[index] ??= turns[index + 1];
+  for (let index = turns.length - 2; index >= 0; index -= 1) {
+    if (turns[index] === undefined && startsWork(entries[index]!.item)) turns[index] = turns[index + 1];
+  }
   return entries.map((entry, index) => {
     const before = entries[index - 1];
     if (!before || entry.item.type === "user_message" || before.item.type === "user_message") return true;
     const [turn, turnBefore] = [turns[index], turns[index - 1]];
-    return turn !== undefined && turnBefore !== undefined ? turn !== turnBefore : startsWork(entry.item);
+    if (turn !== undefined && turnBefore !== undefined) return turn !== turnBefore;
+    return startsWork(entry.item) || followsReply(before, entry);
   });
 }
 

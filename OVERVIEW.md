@@ -10,7 +10,9 @@ When the agent took screenshots, the line counts them too. Click that count to o
 
 While a turn is open on desktop or web, the chat stops following new output, so the view stays put while the agent keeps working. Closing it follows the latest output again, unless you scrolled away in the meantime.
 
-A turn is whatever Paseo counts as one, not just what follows your message. When a background task or subagent finishes and the agent starts working again on its own, that is a new turn with its own line, and the reply that ended the turn before it stays in the chat. A reply only folds when a later message arrives in the same turn.
+A turn is whatever Paseo counts as one, not just what follows your message. When a background task or subagent finishes and the agent starts working again on its own, that is a new turn with its own line, and the reply that ended the turn before it stays in the chat. A reply only folds when a later message arrives in the same turn. Paseo only knows where a turn ended until its host restarts. For older history the plugin works it out from the messages themselves, which is reliable for Claude agents; for other agents, turns the agent started on its own may then read as one.
+
+Paseo's own Chat display setting can fold a turn too, behind a "View turn details" row. When it is set to Collapse turns, the plugin opens those turns and hides Paseo's row on desktop and web, so the zig-zag line is the only summary. A line can blink for a moment when such a turn ends, and an opened one closes. Setting Chat display to Collapse tool calls or Full avoids that. In the phone and tablet apps the plugin cannot open Paseo's turns, so use one of those two settings there.
 
 While a chat is open, the plugin reads the agent's timeline from your Paseo host and follows its live events. That is how it knows where each turn ends, and it lets earlier messages fold before they are shown rather than appearing and then collapsing as you scroll. A turn that starts above what the chat has loaded is read from the timeline too, so its counts and sections stay complete.
 

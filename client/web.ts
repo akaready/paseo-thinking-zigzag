@@ -35,6 +35,8 @@ interface StyleElement {
 }
 declare const document: {
   readonly head: { appendChild(element: StyleElement): void };
+  readonly body: DomElement;
+  querySelectorAll(selector: string): ArrayLike<DomElement>;
   createElement(tag: "style"): StyleElement;
   createRange(): { selectNodeContents(node: DomElement): void; getBoundingClientRect(): Box };
   addEventListener(type: "pointerdown", listener: PointerListener, capture: boolean): void;
@@ -52,12 +54,20 @@ declare class ResizeObserver {
   observe(target: DomElement): void;
   disconnect(): void;
 }
+declare class MutationObserver {
+  constructor(callback: () => void);
+  observe(target: DomElement, options: { childList: boolean; subtree: boolean }): void;
+  disconnect(): void;
+}
 declare function requestAnimationFrame(callback: () => void): number;
 declare const window: {
   addEventListener(type: "keydown", listener: (event: { key: string; preventDefault(): void }) => void): void;
   removeEventListener(type: "keydown", listener: (event: { key: string; preventDefault(): void }) => void): void;
 };
-declare function getComputedStyle(element: DomElement): { backgroundColor: string };
+declare function getComputedStyle(element: DomElement): {
+  backgroundColor: string;
+  borderLeftWidth: string;
+};
 
 const isWeb = Platform.OS === "web";
 const CHAT_SCROLLER = '[data-testid="agent-chat-scroll"]';
@@ -531,29 +541,115 @@ export function watchLayout(node: unknown, watcher: () => void): () => void {
   };
 }
 
+// With Chat display set to "Collapse turns", Paseo puts a finished turn's rows behind a "View turn
+// details" row whenever the turn has a message before its last one, and this plugin's line goes
+// with them. The line is that summary already, so every such turn is opened and its Paseo row
+// hidden. Plugins have no API for this. Paseo keeps which turns are open in the chat's own state,
+// which only its row component can reach: the component's props say whether the turn is open and
+// carry the function that opens one. A row is hidden only once Paseo says its turn is open, so a
+// Paseo release that changes these props leaves its own row in place rather than an empty turn.
+const TURN_SUMMARY_TEST_ID = "turn-summary";
+const TURN_OPEN_ATTRIBUTE = "data-thinking-zigzag-turn-open";
+// Paseo draws an opened turn's rows as details: indented, beside a rule down their left. A turn
+// opened here is no disclosure, so those rows are marked and a stylesheet lines them up with the
+// rest. Each row is measured once; the rows of a turn follow its "View turn details" row.
+const TURN_ROW_ATTRIBUTE = "data-thinking-zigzag-turn-row";
+const measuredRows = new WeakSet<DomElement>();
+
+function markTurnRows(host: DomElement) {
+  for (let row = host.nextElementSibling; row; row = row.nextElementSibling) {
+    if (!measuredRows.has(row)) {
+      measuredRows.add(row);
+      const level = row.firstElementChild?.firstElementChild;
+      if (level && getComputedStyle(level).borderLeftWidth !== "0px") row.setAttribute(TURN_ROW_ATTRIBUTE, "");
+    }
+    if (row.getAttribute(TURN_ROW_ATTRIBUTE) === null) return;
+  }
+}
+
+interface TurnSummaryProps {
+  item?: { kind?: unknown; hostId?: unknown; expanded?: unknown };
+  onExpandedChange?: unknown;
+}
+interface Fiber {
+  return: Fiber | null;
+  alternate: Fiber | null;
+  memoizedProps: TurnSummaryProps | null;
+}
+
+// The turns each chat has been asked to open, by the chat's own function for opening one. A turn
+// is asked for once: asking again would only make Paseo draw the chat again.
+const askedOpen = new WeakMap<object, Set<string>>();
+
+function openCollapsedTurns() {
+  const chats = new Set<DomElement>();
+  for (const summary of Array.from(document.querySelectorAll(`[data-testid="${TURN_SUMMARY_TEST_ID}"]`))) {
+    const key = Object.keys(summary).find((name) => name.startsWith("__reactFiber$"));
+    let fiber = key ? (summary as unknown as Record<string, Fiber | null>)[key] : null;
+    while (fiber && fiber.memoizedProps?.item?.kind !== "turn_summary") fiber = fiber.return;
+    const { item, onExpandedChange } = fiber?.memoizedProps ?? {};
+    if (typeof item?.hostId !== "string" || typeof onExpandedChange !== "function") continue;
+    const asked = askedOpen.get(onExpandedChange) ?? new Set<string>();
+    askedOpen.set(onExpandedChange, asked);
+    const open = (hostId: string | null | undefined) => {
+      if (!hostId || asked.has(hostId)) return;
+      asked.add(hostId);
+      onExpandedChange(hostId, true);
+    };
+    // React keeps two copies of a component's props and the row can hold the older one. A turn
+    // only ever goes from closed to open here, so either copy saying open means it is.
+    const isOpen = [fiber, fiber?.alternate].some((copy) => copy?.memoizedProps?.item?.expanded === true);
+    const host = summary.closest(`[${ROW_ID}]`);
+    if (isOpen && host) {
+      host.setAttribute(TURN_OPEN_ATTRIBUTE, "");
+      markTurnRows(host);
+    } else open(item.hostId);
+
+    // A turn hangs off the user message that started it. Asking for the chat's other turns ahead
+    // of time means that when one ends, Paseo never takes its rows away, so its line stays put.
+    const chat = summary.closest(CHAT_SCROLLER);
+    if (!chat || chats.has(chat)) continue;
+    chats.add(chat);
+    for (const user of Array.from(chat.querySelectorAll(`[data-testid="${USER_MESSAGE_TEST_ID}"]`))) {
+      open(user.closest(`[${ROW_ID}]`)?.getAttribute(ROW_ID));
+    }
+  }
+}
+
 /**
  * Removes the gap Paseo leaves below every timeline row from item rows, so a turn takes only the
  * space its line needs. A stylesheet rule, because Paseo adds the gap again whenever a row gets
  * a new neighbor. The gap sits on Paseo's row wrapper, two levels above the plugin's view: a margin
- * in the chat, and padding inside a turn Paseo folds under "View turn details".
- * Also adds the stylesheet that folds messages. Web only; returns the cleanup.
+ * in the chat, and padding inside a turn Paseo folds under "View turn details". Inside such a turn
+ * Paseo adds a level between the two, so the gap is one level further up.
+ * Also adds the stylesheet that folds messages, and opens the turns Paseo collapses. Web only;
+ * returns the cleanup.
  */
 export function installStyles(): () => void {
   if (!isWeb) return () => {};
   const style = document.createElement("style");
   style.textContent = `
     :has(> * > [data-testid="${ITEM_ROW_TEST_ID}"]) { margin-bottom: 0 !important; padding-bottom: 0 !important; }
+    [${ROW_ID}]:has([data-testid="${ITEM_ROW_TEST_ID}"]) > * { margin-bottom: 0 !important; padding-bottom: 0 !important; }
     [id^="zigzag-part-"]:hover {
       text-decoration: underline;
       text-underline-offset: 2px;
       cursor: pointer;
     }
+    [${ROW_ID}][${TURN_OPEN_ATTRIBUTE}] { height: 0 !important; overflow: hidden !important; visibility: hidden !important; }
+    [${ROW_ID}][${TURN_ROW_ATTRIBUTE}] > * > * { margin-left: 0 !important; padding-left: 0 !important; border-left-width: 0 !important; }
   `;
   document.head.appendChild(style);
   const folds = document.createElement("style");
   document.head.appendChild(folds);
   foldStyle = folds;
+  // Rows mount as a chat opens, as history scrolls in, and as a turn ends. The observer runs
+  // before the page is drawn, so a turn is opened before its "View turn details" row shows.
+  const turns = new MutationObserver(openCollapsedTurns);
+  turns.observe(document.body, { childList: true, subtree: true });
+  openCollapsedTurns();
   return () => {
+    turns.disconnect();
     style.remove();
     folds.remove();
     foldStyle = null;
