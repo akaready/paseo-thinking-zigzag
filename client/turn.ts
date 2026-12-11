@@ -1,7 +1,7 @@
 import type { usePaseo } from "@getpaseo/plugin/client";
 import { useEffect, useState } from "react";
 import { thoughtData, toolData, type ItemData, type ToolCall } from "./items";
-import { foldMessages, turnsChanged, type FoldKey, type Step, type TurnMarks } from "./web";
+import { turnsChanged, type Step, type TurnMarks } from "./web";
 
 type Paseo = ReturnType<typeof usePaseo>;
 type Timeline = ReturnType<Paseo["agents"]["ref"]>["timeline"];
@@ -91,8 +91,7 @@ function isAnchor({ item }: Entry, anchor: ItemData) {
     : item.type === "reasoning" && item.text === anchor.body;
 }
 
-function toStep({ item, timestamp }: Entry, shown: boolean): Step<ItemData> | null {
-  if (item.type === "assistant_message") return item.text.trim() ? { prose: item.text, shown } : null;
+function toStep({ item, timestamp }: Entry): Step<ItemData> | null {
   const data =
     item.type === "reasoning"
       ? thoughtData(item.text, "complete")
@@ -120,10 +119,7 @@ export async function fetchTurn(paseo: Paseo, agentId: string, anchor: ItemData)
         let end = at;
         while (end + 1 < entries.length && !starts[end + 1]) end += 1;
         const turn = entries.slice(start, end + 1);
-        const latest = turn.findLastIndex(
-          ({ item }) => item.type === "assistant_message" && !!item.text.trim(),
-        );
-        return turn.flatMap((entry, index) => toStep(entry, index === latest) ?? []);
+        return turn.flatMap((entry) => toStep(entry) ?? []);
       }
     }
     if (!page.hasOlder || !page.startCursor) return [];
@@ -153,54 +149,23 @@ function entryKey(entry: Entry) {
 }
 
 /**
- * What the timeline says about its turns: the last row of each one that has ended, and every agent
- * message that a later message in its own turn supersedes, so the chat can fold those before it
- * shows them. Also notes each message's turn in `messageTurn`. The latest turn has ended when it
- * is not `active`, the turn the agent is working in.
+ * What the timeline says about its turns: the last row of each one that has ended. The latest turn
+ * has ended when it is not `active`, the turn the agent is working in.
  */
-function turnsIn(
-  entries: Entry[],
-  active: string | null | undefined,
-  messageTurn: Map<string, string>,
-) {
+function turnEnds(entries: Entry[], active: string | null | undefined) {
   const ends = new Set<string>();
-  const superseded: FoldKey[] = [];
-  // The turn's messages, and which of them is the latest. Paseo stores one message as several
-  // entries when something else lands in the middle of it, so entries with one key are one
-  // message: its parts stay together, and none of them supersedes another.
-  let messages: (FoldKey & { key: string })[] = [];
-  let latestMessage: string | null = null;
   let last: string | null = null;
-  const closeTurn = (ended: boolean) => {
-    if (ended && last) ends.add(last);
-    for (const { key, ...message } of messages) {
-      if (key !== latestMessage) superseded.push({ ...message, text: message.text.trim() });
-    }
-    messages = [];
-    latestMessage = null;
-    last = null;
-  };
   const starts = turnStarts(entries);
   entries.forEach((entry, index) => {
-    if (index > 0 && starts[index]) closeTurn(true);
-    const { item, timestamp } = entry;
-    const key = entryKey(entry);
-    // A message with no text has no row, so it supersedes nothing.
-    if (item.type === "assistant_message" && key) {
-      const earlier = messages.find((message) => message.key === key);
-      if (earlier) earlier.text += item.text;
-      else {
-        const id = item.messageId ? { messageId: item.messageId } : { createdAt: Date.parse(timestamp) };
-        messages.push({ key, text: item.text, ...id });
-      }
-      latestMessage = key;
-      if (item.messageId && entry.turnId) messageTurn.set(item.messageId, entry.turnId);
+    if (index > 0 && starts[index]) {
+      if (last) ends.add(last);
+      last = null;
     }
-    last = key ?? last;
+    last = entryKey(entry) ?? last;
   });
   const latest = entries[entries.length - 1]?.turnId;
-  closeTurn(active !== undefined && latest !== undefined && latest !== active);
-  return { ends, superseded };
+  if (active !== undefined && latest !== undefined && latest !== active && last) ends.add(last);
+  return ends;
 }
 
 // A row cannot see the agent's turns, and off the web it cannot see the page around it either, so
@@ -228,7 +193,7 @@ function watch(paseo: Paseo, agentId: string): Watched {
   const state: Watched = {
     entries: [],
     readAt: 0,
-    turns: { ends: new Set(), messageTurn: new Map() },
+    turns: { ends: new Set() },
     rows: new Set(),
     idle: null,
     stop: () => {},
@@ -240,9 +205,7 @@ function watch(paseo: Paseo, agentId: string): Watched {
     state.entries = entries;
     state.readAt = Date.now();
     for (const { turnId } of entries) if (turnId) turnsSeen.add(turnId);
-    const { ends, superseded } = turnsIn(entries, active, state.turns.messageTurn);
-    state.turns.ends = ends;
-    foldMessages(superseded);
+    state.turns.ends = turnEnds(entries, active);
     turnsChanged();
     state.rows.forEach((row) => row());
   };
@@ -271,11 +234,6 @@ function watch(paseo: Paseo, agentId: string): Watched {
     if (settle) clearTimeout(settle);
     const turnId = event.type === "timeline" || event.type === "turn_started" ? event.turnId : undefined;
     if (turnId !== undefined) {
-      // A message's turn is known as it starts, so the one before it in that turn folds at once.
-      if (event.type === "timeline" && event.item.type === "assistant_message" && event.item.messageId) {
-        state.turns.messageTurn.set(event.item.messageId, turnId);
-        turnsChanged();
-      }
       // A new turn means the one before it has ended. Where it ended is read now, before the
       // new turn's rows show.
       if (!turnsSeen.has(turnId)) {

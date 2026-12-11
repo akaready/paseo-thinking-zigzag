@@ -10,18 +10,18 @@ import {
   useState,
 } from "react";
 import { Animated, Dimensions, Easing, Image, Platform, Pressable, ScrollView, Text, TextInput, View, type ImageStyle, type StyleProp, type ViewStyle } from "react-native";
-import { useQuery } from "@tanstack/react-query";
+import { useQueries, useQuery } from "@tanstack/react-query";
 import type { ItemData } from "./items";
 import { readScreenshot } from "../shared/screenshot";
 import type { ReactNode } from "react";
-import { chatColumn, onKeys, onPressOutside, readSetting, writeSetting } from "./web";
+import { onPressOutside, readSetting, shotAttributes, writeSetting } from "./web";
+import { openFileShot } from "./lightbox";
 
 export type Category = ItemData["category"];
 
-/** A stretch of work and the agent message that announced it. */
+/** A stretch of work. */
 export interface Section {
   heading: string;
-  message: string;
   items: ItemData[];
 }
 
@@ -213,13 +213,16 @@ function shotNoun(count: number) {
   return count + (count === 1 ? " screenshot" : " screenshots");
 }
 
-export function summaryParts(sections: Section[]): { kind: SummaryKind; text: string }[] {
+export function summaryParts(
+  sections: Section[],
+  missing: ReadonlySet<string> = NONE,
+): { kind: SummaryKind; text: string }[] {
   const counts = new Map<Category, number>();
   let shots = 0;
   for (const section of sections) {
     for (const item of visibleItems(section.items)) {
       counts.set(item.category, (counts.get(item.category) ?? 0) + 1);
-      if (item.screenshot) shots += 1;
+      if (item.screenshot && !missing.has(item.path)) shots += 1;
     }
   }
   const parts: { kind: SummaryKind; text: string }[] = TYPE_ORDER.flatMap((kind) => {
@@ -231,12 +234,12 @@ export function summaryParts(sections: Section[]): { kind: SummaryKind; text: st
   return parts;
 }
 
-function countsText(items: ItemData[]) {
+function countsText(items: ItemData[], missing: ReadonlySet<string>) {
   const counts = new Map<Category, number>();
   let shots = 0;
   for (const item of visibleItems(items)) {
     counts.set(item.category, (counts.get(item.category) ?? 0) + 1);
-    if (item.screenshot) shots += 1;
+    if (item.screenshot && !missing.has(item.path)) shots += 1;
   }
   const parts = TYPE_ORDER.flatMap((kind) => {
     const count = counts.get(kind);
@@ -405,7 +408,6 @@ export function Panel({
   const prefs = usePrefs();
   const cwd = useAgent(agentId, (agent) => agent.cwd) ?? "";
   const [openShot, setOpenShot] = useState<string | null>(null);
-  const [lightbox, setLightbox] = useState<string | null>(null);
   const [view, setViewState] = useState<"timeline" | "type">(PREFS.view);
   const [previews, setPreviewsState] = useState(PREFS.previews);
   const [durations, setDurationsState] = useState(PREFS.durations);
@@ -413,25 +415,12 @@ export function Panel({
   const styles = useMemo(() => createStyles(theme, compact), [theme, compact]);
   const [, bump] = useReducer((value: number) => value + 1, 0);
   const allItems = useMemo(() => sections.flatMap((section) => visibleItems(section.items)), [sections]);
-  const shotItems = useMemo(() => allItems.filter((item) => item.screenshot && item.path), [allItems]);
-  const shotPaths = useMemo(() => [...new Set(shotItems.map((item) => item.path))], [shotItems]);
-  const shotIndex = lightbox ? shotPaths.indexOf(lightbox) : -1;
-  // The lightbox covers the chat column only, measured when it opens.
-  const [column, setColumn] = useState<{ left: number; width: number } | null>(null);
-  const openLightbox = (path: string) => {
-    setColumn(chatColumn(panelRef.current));
-    setLightbox(path);
-  };
-
-  // Arrow keys step through the turn's screenshots while the lightbox is open; Escape closes it.
-  useEffect(() => {
-    if (!lightbox) return;
-    return onKeys((key) => {
-      if (key === "Escape") return setLightbox(null);
-      const next = shotPaths[shotIndex + (key === "ArrowLeft" ? -1 : key === "ArrowRight" ? 1 : 0)];
-      if (next) setLightbox(next);
-    });
-  }, [lightbox, shotIndex, shotPaths]);
+  const missingShots = useMissingShots(agentId, sections);
+  const shotItems = useMemo(
+    () => allItems.filter((item) => item.screenshot && item.path && !missingShots.has(item.path)),
+    [allItems, missingShots],
+  );
+  const openShotViewer = (path: string) => openFileShot(panelRef.current, path, cwd);
   const sectionsOpen = useRef(new Set<number>(view === "type" ? sections.map((_, i) => i) : []));
   // Sections the Type view has already opened. A section that arrives later, while the turn
   // streams, opens too, so Type shows every section's kinds as the mock does.
@@ -826,7 +815,7 @@ export function Panel({
                 cwd={cwd}
                 path={item.path}
                 variant="full"
-                onPress={Platform.OS === "web" ? () => openLightbox(item.path) : undefined}
+                onPress={Platform.OS === "web" ? () => openShotViewer(item.path) : undefined}
                 styles={styles}
               />
             ) : item.kind === "thought" ? (
@@ -854,8 +843,8 @@ export function Panel({
           <View style={styles.chevronSlot}>
             <Icon name={open ? "ChevronDown" : "ChevronRight"} size={14} color={theme.colors.foregroundMuted} />
           </View>
-          <Text numberOfLines={1} style={styles.sectionTitle}>{section.heading || "Before the first reply"}</Text>
-          <Text style={styles.counts}>{countsText(sectionItems)}</Text>
+          <Text numberOfLines={1} style={styles.sectionTitle}>{section.heading}</Text>
+          <Text style={styles.counts}>{countsText(sectionItems, missingShots)}</Text>
         </Pressable>
         {view === "timeline" ? (
           open ? (
@@ -869,7 +858,7 @@ export function Panel({
                     <Icon name="Plus" size={12} color={theme.colors.foregroundMuted} />
                   </View>
                   <Text style={styles.moreText}>
-                    {sectionItems.length - 3} more · {countsText(sectionItems.slice(3))}
+                    {sectionItems.length - 3} more · {countsText(sectionItems.slice(3), missingShots)}
                   </Text>
                 </Pressable>
               ) : null}
@@ -1024,52 +1013,6 @@ export function Panel({
     </View>
   ) : null;
   const menu = menuBody ? (portalToBody ? portalToBody(menuBody) : menuBody) : null;
-  // Web only: the enlarged screenshot sits in a layer over the whole window, so the chat cannot cover it.
-  const lightboxArrow = (step: -1 | 1) => {
-    const target = shotPaths[shotIndex + step];
-    return (
-      <Pressable
-        accessibilityLabel={step < 0 ? "Previous screenshot" : "Next screenshot"}
-        accessibilityState={{ disabled: !target }}
-        onPress={(event) => {
-          event.stopPropagation?.();
-          if (target) setLightbox(target);
-        }}
-        style={[styles.lightboxArrow, target ? null : styles.lightboxArrowOff]}
-      >
-        <Icon name={step < 0 ? "ChevronLeft" : "ChevronRight"} size={24} color={target ? "#ffffff" : "#5c5c5c"} />
-      </Pressable>
-    );
-  };
-  const lightboxBody = lightbox ? (
-    <Pressable
-      accessibilityLabel="Close screenshot"
-      onPress={() => setLightbox(null)}
-      style={[styles.lightbox, column ? { left: column.left, right: undefined, width: column.width } : null]}
-    >
-      {/* Clicks on the image or its controls stay; only the backdrop around them closes. */}
-      <Pressable accessible={false} onPress={(event) => event.stopPropagation?.()} style={styles.lightboxStage}>
-        <ShotImage cwd={cwd} path={lightbox} variant="lightbox" styles={styles} />
-        {shotPaths.length > 1 ? (
-          // Arrows and count sit together under the image; an arrow at either end dims but keeps its place.
-          <View style={styles.lightboxNav}>
-            {lightboxArrow(-1)}
-            <Text style={styles.lightboxCount}>{shotIndex + 1} / {shotPaths.length}</Text>
-            {lightboxArrow(1)}
-          </View>
-        ) : null}
-      </Pressable>
-      <Pressable
-        accessibilityLabel="Close"
-        onPress={() => setLightbox(null)}
-        style={[styles.lightboxArrow, styles.lightboxClose]}
-      >
-        <Icon name="X" size={22} color="#ffffff" />
-      </Pressable>
-    </Pressable>
-  ) : null;
-  const lightboxLayer = lightboxBody && portalToBody ? portalToBody(lightboxBody) : null;
-
   const strip = shotItems.length ? (
     <View style={[styles.strip, shotsOnly ? { marginBottom: 0 } : null]}>
       <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.stripRow}>
@@ -1078,11 +1021,10 @@ export function Panel({
             key={index}
             thumb
             label={"Show screenshot " + item.path}
-            selected={openShot === item.path || lightbox === item.path}
+            selected={openShot === item.path}
+            shot={{ path: item.path, cwd }}
             onPress={() =>
-              shotsOnly && Platform.OS === "web"
-                ? openLightbox(item.path)
-                : setOpenShot(openShot === item.path ? null : item.path)
+              Platform.OS === "web" ? openShotViewer(item.path) : setOpenShot(openShot === item.path ? null : item.path)
             }
             styles={styles}
           >
@@ -1095,7 +1037,7 @@ export function Panel({
           cwd={cwd}
           path={openShot}
           variant="full"
-          onPress={Platform.OS === "web" ? () => openLightbox(openShot) : undefined}
+          onPress={Platform.OS === "web" ? () => openShotViewer(openShot) : undefined}
           styles={styles}
         />
       ) : null}
@@ -1106,7 +1048,6 @@ export function Panel({
     return (
       <View ref={panelRef} style={styles.root}>
         {strip}
-        {lightboxLayer}
       </View>
     );
   }
@@ -1214,9 +1155,50 @@ export function Panel({
       </View>
       {shots ? strip : null}
       <View>{sections.map((section, si) => renderSection(section, si))}</View>
-      {lightboxLayer}
     </View>
   );
+}
+
+const THUMB_EDGE = 320;
+const NONE: ReadonlySet<string> = new Set();
+
+/**
+ * Paths of the turn's screenshots that have no file. A path a command only mentioned is left out of
+ * the strip and the count, and looked for again a few times in case the file is still being written.
+ */
+export function useMissingShots(agentId: string, sections: Section[]): ReadonlySet<string> {
+  const cwd = useAgent(agentId, (agent) => agent.cwd) ?? "";
+  const read = useRpc(readScreenshot);
+  const paths = useMemo(
+    () => [...new Set(sections.flatMap((s) => visibleItems(s.items)).filter((i) => i.screenshot && i.path).map((i) => i.path))],
+    [sections],
+  );
+  const reads = useQueries({ queries: paths.map((path) => shotQuery(read, cwd, path, THUMB_EDGE)) });
+  const key = paths.filter((_, index) => reads[index]?.data?.missing).join("\n");
+  return useMemo(() => (key ? new Set(key.split("\n")) : NONE), [key]);
+}
+
+/**
+ * The read of one screenshot. A file can be rewritten, or still be written when first read, so a
+ * failed read retries a few times and a result goes stale quickly. A file that does not exist yet
+ * is looked for again every few seconds, a handful of times.
+ */
+function shotQuery(
+  read: (input: { cwd: string; path: string; maxEdge?: number }) => Promise<{ mime: string; base64: string; missing?: boolean }>,
+  cwd: string,
+  path: string,
+  maxEdge?: number,
+) {
+  return {
+    queryKey: ["thinking-zigzag", "shot", cwd, path, maxEdge ?? 0],
+    queryFn: () => read({ cwd, path, maxEdge }),
+    enabled: !!cwd,
+    staleTime: 15_000,
+    retry: 4,
+    retryDelay: (attempt: number) => Math.min(500 * 2 ** attempt, 4000),
+    refetchInterval: (query: { state: { data?: { missing?: boolean }; dataUpdateCount: number } }) =>
+      query.state.data?.missing && query.state.dataUpdateCount < 6 ? 3000 : (false as const),
+  };
 }
 
 /** A screenshot the turn produced, read from the agent's directory on the daemon. */
@@ -1229,26 +1211,36 @@ function ShotImage({
 }: {
   cwd: string;
   path: string;
-  variant: "thumb" | "full" | "lightbox";
+  variant: "thumb" | "full";
   onPress?: () => void;
   styles: ReturnType<typeof createStyles>;
 }) {
   const read = useRpc(readScreenshot);
   const [ratio, setRatio] = useState(16 / 10);
-  const maxEdge = variant === "thumb" ? 320 : undefined;
-  const shot = useQuery({
-    queryKey: ["thinking-zigzag", "shot", cwd, path, maxEdge ?? 0],
-    queryFn: () => read({ cwd, path, maxEdge }),
-    enabled: !!cwd,
-    staleTime: Infinity,
-  });
-  if (!shot.data) {
+  const shot = useQuery(shotQuery(read, cwd, path, variant === "thumb" ? THUMB_EDGE : undefined));
+  if (!shot.data || shot.data.missing) {
     const name = path.split("/").pop() ?? path;
-    const note = shot.isError ? "Could not load " + name : variant === "thumb" ? "" : "Loading";
+    const note = shot.data?.missing
+      ? "No file at " + name
+      : shot.isError
+        ? "Could not load " + name
+        : variant === "thumb"
+          ? ""
+          : "Loading";
+    const retry = shot.isError ? (
+      <Pressable accessibilityRole="button" accessibilityLabel={"Reload " + name} onPress={() => void shot.refetch()}>
+        <Text style={styles.shotRetry}>Reload</Text>
+      </Pressable>
+    ) : null;
     return (
-      <View style={variant === "thumb" ? styles.thumbEmpty : [styles.shotFull, { aspectRatio: ratio }]}>
+      <View
+        style={
+          variant === "thumb" ? styles.thumbEmpty : [styles.shotFull, { aspectRatio: ratio }]
+        }
+      >
         <View style={styles.shotEmpty}>
           <Text numberOfLines={2} style={styles.shotNote}>{note}</Text>
+          {retry}
         </View>
       </View>
     );
@@ -1265,15 +1257,13 @@ function ShotImage({
       style={
         variant === "thumb"
           ? styles.thumbImage
-          : variant === "lightbox"
-            ? styles.lightboxImage
-            : [styles.shotFull, { aspectRatio: ratio }]
+          : [styles.shotFull, { aspectRatio: ratio }]
       }
     />
   );
   if (!onPress) return image;
   return (
-    <ShotPress label={"Enlarge " + path} onPress={onPress} styles={styles}>
+    <ShotPress label={"Enlarge " + path} onPress={onPress} shot={{ path, cwd }} styles={styles}>
       {image}
     </ShotPress>
   );
@@ -1285,6 +1275,7 @@ function ShotPress({
   onPress,
   selected = false,
   thumb = false,
+  shot,
   styles,
   children,
 }: {
@@ -1292,6 +1283,8 @@ function ShotPress({
   onPress: () => void;
   selected?: boolean;
   thumb?: boolean;
+  /** The file this stands for, so the viewer can step to it from any other screenshot in the chat. */
+  shot?: { path: string; cwd: string };
   styles: ReturnType<typeof createStyles>;
   children: ReactNode;
 }) {
@@ -1303,6 +1296,7 @@ function ShotPress({
       accessibilityLabel={label}
       accessibilityState={{ selected }}
       onPress={onPress}
+      {...(shot ? ({ dataSet: shotAttributes(shot.path, shot.cwd) } as object) : null)}
       onHoverIn={() => setHovered(true)}
       onHoverOut={() => setHovered(false)}
       onFocus={() => setFocused(true)}
@@ -1597,53 +1591,8 @@ function createStyles(theme: PluginTheme, compact: boolean) {
     thumbImage: { width: "100%" as const, height: "100%" as const },
     thumbEmpty: { width: "100%" as const, height: "100%" as const, alignItems: "center" as const, justifyContent: "center" as const },
     shotFull: { width: "100%" as const, borderRadius: 6, backgroundColor: colors.surface2 },
-    lightbox: {
-      position: "fixed" as unknown as "absolute",
-      top: 0,
-      left: 0,
-      right: 0,
-      bottom: 0,
-      zIndex: 10000,
-      padding: 32,
-      alignItems: "center" as const,
-      justifyContent: "center" as const,
-      backgroundColor: "rgba(0, 0, 0, 0.72)",
-      // Web only: the chat behind blurs rather than showing through.
-      backdropFilter: "blur(14px)",
-      WebkitBackdropFilter: "blur(14px)",
-    } as object,
-    lightboxStage: {
-      width: "100%" as const,
-      maxWidth: 960,
-      height: "82%" as const,
-      alignItems: "center" as const,
-      cursor: "default",
-    } as object,
-    lightboxImage: { width: "100%" as const, flex: 1 },
-    lightboxNav: {
-      flexDirection: "row" as const,
-      alignItems: "center" as const,
-      gap: 16,
-      marginTop: 16,
-    },
-    lightboxArrow: {
-      width: 52,
-      height: 52,
-      borderRadius: 26,
-      alignItems: "center" as const,
-      justifyContent: "center" as const,
-      backgroundColor: "#3a3a3a",
-    },
-    lightboxClose: { position: "absolute" as unknown as "relative", top: 16, right: 16 },
-    lightboxArrowOff: { backgroundColor: "#242424" },
-    lightboxCount: {
-      minWidth: 52,
-      textAlign: "center" as const,
-      color: "rgba(255, 255, 255, 0.85)",
-      fontSize: 13,
-      fontVariant: ["tabular-nums" as const],
-    },
     shotEmpty: { alignItems: "center" as const, justifyContent: "center" as const, padding: 8 },
+    shotRetry: { color: colors.foreground, fontSize: 11.5, textDecorationLine: "underline" as const, paddingTop: 4 },
     shotNote: { color: colors.foregroundMuted, fontSize: 11.5, textAlign: "center" as const },
     pre: {
       marginTop: 2,

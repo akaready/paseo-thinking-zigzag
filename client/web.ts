@@ -27,6 +27,32 @@ interface DomElement {
   querySelector(selector: string): DomElement | null;
   querySelectorAll(selector: string): ArrayLike<DomElement>;
   dispatchEvent(event: unknown): boolean;
+  focus(): void;
+  appendChild(node: DomElement): unknown;
+  remove(): void;
+  addEventListener(type: "keydown", listener: (event: KeyEvent) => void): void;
+  removeEventListener(type: "keydown", listener: (event: KeyEvent) => void): void;
+}
+interface ImageElement extends DomElement {
+  readonly complete: boolean;
+  readonly naturalWidth: number;
+  readonly currentSrc: string;
+  readonly src: string;
+}
+interface KeyEvent {
+  key: string;
+  target?: unknown;
+  shiftKey?: boolean;
+  ctrlKey?: boolean;
+  metaKey?: boolean;
+  altKey?: boolean;
+  preventDefault(): void;
+  stopPropagation?(): void;
+  stopImmediatePropagation?(): void;
+}
+interface ClickEvent extends KeyEvent {
+  button: number;
+  defaultPrevented: boolean;
 }
 type PointerListener = (event: { target: unknown }) => void;
 interface StyleElement {
@@ -34,14 +60,22 @@ interface StyleElement {
   remove(): void;
 }
 declare const document: {
+  readonly activeElement: DomElement | null;
+  querySelector(selector: string): DomElement | null;
   readonly head: { appendChild(element: StyleElement): void };
   readonly body: DomElement;
   querySelectorAll(selector: string): ArrayLike<DomElement>;
   createElement(tag: "style"): StyleElement;
+  createElement(tag: "div"): DomElement;
   createRange(): { selectNodeContents(node: DomElement): void; getBoundingClientRect(): Box };
   addEventListener(type: "pointerdown", listener: PointerListener, capture: boolean): void;
   removeEventListener(type: "pointerdown", listener: PointerListener, capture: boolean): void;
+  addEventListener(type: "click", listener: (event: ClickEvent) => void, capture: boolean): void;
+  removeEventListener(type: "click", listener: (event: ClickEvent) => void, capture: boolean): void;
+  addEventListener(type: "keydown", listener: (event: KeyEvent) => void, capture: boolean): void;
+  removeEventListener(type: "keydown", listener: (event: KeyEvent) => void, capture: boolean): void;
 };
+declare function getSelection(): { isCollapsed: boolean; toString(): string } | null;
 declare class WheelEvent {
   constructor(type: "wheel", init: { deltaY: number });
 }
@@ -61,8 +95,8 @@ declare class MutationObserver {
 }
 declare function requestAnimationFrame(callback: () => void): number;
 declare const window: {
-  addEventListener(type: "keydown", listener: (event: { key: string; preventDefault(): void }) => void): void;
-  removeEventListener(type: "keydown", listener: (event: { key: string; preventDefault(): void }) => void): void;
+  addEventListener(type: "keydown", listener: (event: KeyEvent) => void): void;
+  removeEventListener(type: "keydown", listener: (event: KeyEvent) => void): void;
 };
 declare function getComputedStyle(element: DomElement): {
   backgroundColor: string;
@@ -79,6 +113,23 @@ export function chatColumn(node: unknown): { left: number; width: number } | nul
   if (!scroller) return null;
   const { left, width } = scroller.getBoundingClientRect();
   return { left, width };
+}
+
+/**
+ * Calls `onGone` once the chat holding `node` is no longer the one on screen: its scroller left the
+ * page or is hidden, or the page moved to another address. Web only; returns the cleanup.
+ */
+export function watchChat(node: unknown, onGone: () => void): () => void {
+  if (!isWeb || !node) return () => {};
+  const scroller = (node as DomElement).closest(CHAT_SCROLLER) as unknown as
+    | { isConnected: boolean; getClientRects(): ArrayLike<unknown> }
+    | null;
+  const address = location.href;
+  const timer = setInterval(() => {
+    const here = !scroller || (scroller.isConnected && scroller.getClientRects().length > 0);
+    if (!here || location.href !== address) onGone();
+  }, 150);
+  return () => clearInterval(timer);
 }
 
 /** Test ID on every item row, so rows can find the other rows of their turn. */
@@ -123,12 +174,10 @@ function isItemRow(element: DomElement) {
   return element.getAttribute("data-testid") === ITEM_ROW_TEST_ID;
 }
 
-/** One block of an agent message, which Paseo renders as its own row. */
+/** One block of an agent message, which Paseo renders as its own row. It always stays in the chat. */
 interface Prose {
   element: DomElement;
-  text: string;
   messageId: string | null;
-  rowId: string | null;
 }
 
 interface UserMark {
@@ -137,19 +186,9 @@ interface UserMark {
 type Found = DomElement | UserMark | Prose;
 type NonUser = Exclude<Found, UserMark>;
 
-// A folded message is hidden, and hidden text loses its line breaks, so a block's text is kept
-// from when it was last shown.
-const foldedText = new Map<string, string>();
-
 function readProse(element: DomElement): Prose {
-  const row = element.closest(`[${ROW_ID}]`);
-  const rowId = row?.getAttribute(ROW_ID) ?? null;
-  const messageId = row?.getAttribute(MESSAGE_ID) ?? null;
-  const text =
-    (rowId && foldedText.get(rowId)) ||
-    timelineText(messageId, rowId) ||
-    (element.innerText ?? "").trim();
-  return { element, text, messageId, rowId };
+  const messageId = element.closest(`[${ROW_ID}]`)?.getAttribute(MESSAGE_ID) ?? null;
+  return { element, messageId };
 }
 
 // Visits the item rows, user messages, and agent messages in `element`, in reading order or in
@@ -203,72 +242,11 @@ function walk(
   return "end";
 }
 
-// Agent messages before the turn's latest one fold into its line. A stylesheet collapses them by
-// message ID, so a message Paseo mounts again later stays folded from its first frame. Folded
-// rows keep their place at zero height rather than leaving the layout: Paseo keeps the reader's
-// place by measuring every row, and a row with no layout box measures at the top of the page.
-const folded = new Set<string>();
-const foldedKeyLists = new WeakSet<object>();
-let foldStyle: StyleElement | null = null;
-
-const quote = (value: string) => `"${value.replace(/["\\]/g, "\\$&")}"`;
-
-function addFolds(selectors: string[]) {
-  const added = selectors.filter((selector) => !folded.has(selector));
-  if (!added.length || !foldStyle) return;
-  for (const selector of added) folded.add(selector);
-  // One rule per selector, so a selector a browser rejects drops only itself.
-  foldStyle.textContent = Array.from(
-    folded,
-    (selector) =>
-      `${selector} { height: 0 !important; overflow: hidden !important; visibility: hidden !important; }`,
-  ).join("\n");
-}
-
-function fold(messageIds: string[]) {
-  addFolds(messageIds.map((id) => `[${ROW_ID}][${MESSAGE_ID}=${quote(id)}]`));
-}
-
-/**
- * A message from the agent's timeline: its ID when the provider gave one, otherwise when it was
- * created, which is how Paseo names the rows of a message without an ID. Its text stands in for
- * the rows', which fold before they can be read.
- */
-export type FoldKey = ({ messageId: string } | { createdAt: number }) & { text: string };
-
-const supersededText = new Map<string, string>();
-
 // Paseo names a message's rows after the message: its ID, `<ID>:segment:<n>` for later
-// segments, or `assistant_<created>_<hash>_<n>` without an ID; and splits one into rows
-// `<row>:block:<n>`, of which the first carries the whole message here.
+// segments, or `assistant_<created>_<hash>_<n>` without an ID. They all share one key.
 function messageKey(messageId: string) {
   const created = /^assistant_(\d+)_/.exec(messageId)?.[1];
   return created ? `created:${created}` : messageId.split(":segment:")[0]!;
-}
-
-function timelineText(messageId: string | null, rowId: string | null) {
-  if (!messageId || /:block:[1-9]\d*$/.test(rowId ?? "")) return undefined;
-  return supersededText.get(messageKey(messageId));
-}
-
-/** Folds messages read from the timeline, before Paseo mounts their rows. Web only. */
-export function foldMessages(keys: FoldKey[]) {
-  if (!isWeb || foldedKeyLists.has(keys)) return;
-  foldedKeyLists.add(keys);
-  for (const key of keys) {
-    supersededText.set("messageId" in key ? key.messageId : `created:${key.createdAt}`, key.text);
-  }
-  addFolds(
-    keys.flatMap((key) =>
-      "messageId" in key
-        ? [
-            `[${ROW_ID}][${MESSAGE_ID}=${quote(key.messageId)}]`,
-            // Paseo names a message's later segments after it.
-            `[${ROW_ID}][${MESSAGE_ID}^=${quote(`${key.messageId}:segment:`)}]`,
-          ]
-        : [`[${ROW_ID}][${MESSAGE_ID}^=${quote(`assistant_${key.createdAt}_`)}]`],
-    ),
-  );
 }
 
 /** Marks the row whose line is open, so it keeps the line while the turn changes. Web only. */
@@ -280,11 +258,8 @@ export function markRunOpen(node: unknown, open: boolean) {
   changed();
 }
 
-/**
- * An agent message or an item, in the order the turn produced them. A message is `shown` when it
- * is the turn's latest, which stays in the chat; the rest fold into the line.
- */
-export type Step<T> = { prose: string; shown: boolean } | { item: T };
+/** One item of a turn, in the order the turn produced them. Messages are never part of a line. */
+export type Step<T> = { item: T };
 
 // The row that draws a turn's line, keyed by what sits before the turn: a user message, or the
 // row that ended the turn before it. A turn at the top of the chat has no key, so its leader is
@@ -301,8 +276,6 @@ let leaderAtTop: DomElement | null = null;
 export interface TurnMarks {
   /** The last row of each turn that has ended. */
   ends: Set<string>;
-  /** The turn of each agent message that has an ID. */
-  messageTurn: Map<string, string>;
 }
 
 /** Measures every turn again, after the timeline has said something new about them. Web only. */
@@ -314,7 +287,7 @@ export function turnsChanged() {
 export interface Run<T> {
   /** Whether this row draws the turn's line. */
   leads: boolean;
-  /** The turn's agent messages and items in order, when this row leads. */
+  /** The turn's items in order, when this row leads. */
   steps: Step<T>[];
   /** Whether the turn starts above what is loaded, so steps are missing. */
   partial: boolean;
@@ -323,7 +296,7 @@ export interface Run<T> {
 /**
  * Reports this row's turn now, whenever any row publishes, and whenever the timeline says more
  * about turns. The turn's first row draws its line, which keeps it in one place as the turn
- * grows, and folds the turn's earlier messages.
+ * grows. Messages stay in the chat; the line holds only the turn's thinking and tool calls.
  * An open line stays with its row. Reports null off the web, where each row is its own run.
  * Returns the cleanup.
  */
@@ -365,7 +338,7 @@ export function trackRun<T>(
     // This row's turn runs from the row after the previous turn's last one to its own last one.
     // A message split into several rows shares one key, so the last of them is the turn's end.
     const keys = span.map((found) =>
-      "text" in found
+      "element" in found
         ? found.messageId && messageKey(found.messageId)
         : published.get(found)?.key,
     );
@@ -379,31 +352,13 @@ export function trackRun<T>(
     while (last < span.length - 1 && !endsTurn(last)) last += 1;
     const turn = span.slice(first, last + 1);
     const previous = first > 0 ? span[first - 1]! : null;
-    const boundary = previous ? ("text" in previous ? previous.element : previous) : user;
+    const boundary = previous ? ("element" in previous ? previous.element : previous) : user;
     const start = previous ? "stopped" : reached;
-
-    // A message folds once a later one is known to be in its turn. Until the timeline has said
-    // so it stays, because hiding a finished reply is far worse than showing an earlier message.
-    // Messages that are only an image have no text, and fold all the same.
-    // One message can be several rows, when something else landed in the middle of it. Its rows
-    // share a key and stay together: a reply's first half is not an earlier message.
-    const prose = turn.filter((found): found is Prose => "text" in found);
-    const keyOf = (block: Prose | undefined) => (block?.messageId ? messageKey(block.messageId) : null);
-    const latest = keyOf(prose[prose.length - 1]);
-    const latestTurn = latest ? marks?.messageTurn.get(latest) : undefined;
-    const earlier = prose.filter((block) => {
-      const key = keyOf(block);
-      return (
-        !!key && key !== latest && latestTurn !== undefined && marks?.messageTurn.get(key) === latestTurn
-      );
-    });
-    for (const block of earlier) if (block.rowId && block.text) foldedText.set(block.rowId, block.text);
-    fold(earlier.map((block) => block.messageId!));
 
     // The line belongs to one row of the turn, and keeps that row while it stays mounted: Paseo
     // mounts an earlier row of the same turn as history scrolls in, and re-electing the first row
     // would make the line jump, revealing one and hiding the other. An open line pins its row too.
-    const rows = turn.filter((found): found is DomElement => !("text" in found));
+    const rows = turn.filter((found): found is DomElement => !("element" in found));
     const open = rows.find((member) => member.getAttribute(OPEN_ATTRIBUTE) === "true");
     let leader = open;
     if (!leader && start !== "unmounted") {
@@ -417,12 +372,9 @@ export function trackRun<T>(
     const leads = leader === row;
     if (!leads) return onChange({ leads, steps: [], partial: false });
 
-    const steps = turn.flatMap((found): Step<T>[] => {
-      if (!("text" in found)) {
-        const item = published.get(found);
-        return item ? [{ item: item.data as T }] : [];
-      }
-      return found.text ? [{ prose: found.text, shown: keyOf(found) === latest }] : [];
+    const steps = rows.flatMap((found): Step<T>[] => {
+      const item = published.get(found);
+      return item ? [{ item: item.data as T }] : [];
     });
     onChange({ leads, steps, partial: start !== "stopped" });
   };
@@ -640,9 +592,6 @@ export function installStyles(): () => void {
     [${ROW_ID}][${TURN_ROW_ATTRIBUTE}] > * > * { margin-left: 0 !important; padding-left: 0 !important; border-left-width: 0 !important; }
   `;
   document.head.appendChild(style);
-  const folds = document.createElement("style");
-  document.head.appendChild(folds);
-  foldStyle = folds;
   // Rows mount as a chat opens, as history scrolls in, and as a turn ends. The observer runs
   // before the page is drawn, so a turn is opened before its "View turn details" row shows.
   const turns = new MutationObserver(openCollapsedTurns);
@@ -651,11 +600,6 @@ export function installStyles(): () => void {
   return () => {
     turns.disconnect();
     style.remove();
-    folds.remove();
-    foldStyle = null;
-    folded.clear();
-    foldedText.clear();
-    supersededText.clear();
     contentObserver?.disconnect();
     contentObserver = null;
     watchedContent.clear();
@@ -812,15 +756,162 @@ export function holdChatScroll(node: unknown): (closeMs: number) => void {
   };
 }
 
-/** Calls `handler` with each key pressed while the window has focus. Web only; returns the cleanup. */
+const LIGHTBOX_KEYS = ["ArrowLeft", "ArrowRight", "Escape", "+", "=", "-", "_", "0"];
+
+/** Calls `handler` with each lightbox key pressed while the window has focus. Web only; returns the cleanup. */
 export function onKeys(handler: (key: string) => void): () => void {
   if (!isWeb) return () => {};
-  const listener = (event: { key: string; preventDefault(): void }) => {
-    if (["ArrowLeft", "ArrowRight", "Escape"].includes(event.key)) {
+  const listener = (event: KeyEvent) => {
+    // Browser shortcuts such as Cmd+Plus keep working.
+    if (event.ctrlKey || event.metaKey || event.altKey) return;
+    if (LIGHTBOX_KEYS.includes(event.key)) {
       event.preventDefault();
       handler(event.key);
     }
   };
   window.addEventListener("keydown", listener);
   return () => window.removeEventListener("keydown", listener);
+}
+
+// A disabled button cannot take focus, so it is not a stop.
+const FOCUSABLE = '[tabindex="0"], button:not(:disabled), a[href], input:not(:disabled)';
+
+/**
+ * Moves focus into a dialog and keeps Tab inside it. The returned cleanup gives focus back to the
+ * element that held it, or to the one matching `returnTo` when that element has since been replaced.
+ */
+export function trapFocus(container: unknown, returnTo: string): () => void {
+  if (!isWeb || !container) return () => {};
+  const box = container as DomElement;
+  const before = document.activeElement;
+  box.focus();
+  const listener = (event: KeyEvent) => {
+    if (event.key !== "Tab") return;
+    const stops = Array.from(box.querySelectorAll(FOCUSABLE));
+    if (!stops.length) {
+      event.preventDefault();
+      return box.focus();
+    }
+    const at = stops.findIndex((node) => node === document.activeElement);
+    const next = stops[(at + (event.shiftKey ? stops.length - 1 : 1)) % stops.length];
+    // Wrap at either end, and pull focus back in when it sits on the dialog itself.
+    if (at === -1 || (event.shiftKey ? at === 0 : at === stops.length - 1)) {
+      event.preventDefault();
+      next.focus();
+    }
+  };
+  box.addEventListener("keydown", listener);
+  return () => {
+    box.removeEventListener("keydown", listener);
+    const connected = before && (before as unknown as { isConnected?: boolean }).isConnected;
+    (connected ? before : document.querySelector(returnTo))?.focus();
+  };
+}
+
+/** A screenshot in the chat: an image the page already shows (`src`), or a file the daemon reads (`path`). */
+export interface Shot {
+  key: string;
+  /** What assistive tech calls the image, and what focus returns to when the viewer closes. */
+  label: string;
+  src?: string;
+  path?: string;
+  cwd?: string;
+}
+
+const LAYER_ATTRIBUTE = "data-thinking-zigzag-lightbox";
+const SHOT_PATH = "data-zigzag-shot";
+const SHOT_CWD = "data-zigzag-cwd";
+/** Props for an element that stands for a file screenshot, so the chat's gallery can find it. */
+export function shotAttributes(path: string, cwd: string) {
+  return { zigzagShot: path, zigzagCwd: cwd };
+}
+/** Smaller than this is an avatar, an icon or a badge, not a screenshot. */
+const MIN_SHOT_PX = 80;
+/** What a click on an image leaves alone: a link or a control that does something of its own. */
+const CONTROL = 'a[href], button, [role="button"], [role="link"], input, textarea, select, [contenteditable="true"]';
+
+/** The image under `target` when it is a screenshot in the chat: not the plugin's own, not in a control. */
+function chatImage(target: unknown): ImageElement | null {
+  const start = target as DomElement | null;
+  if (!start || typeof start.closest !== "function") return null;
+  const img = start.closest("img") as ImageElement | null;
+  if (!img || !img.closest(CHAT_SCROLLER)) return null;
+  if (img.closest(`[data-testid="${ITEM_ROW_TEST_ID}"], [${LAYER_ATTRIBUTE}]`)) return null;
+  // Paseo draws its own chat images as role="button"; any other control keeps its own click.
+  const control = img.closest(CONTROL);
+  if (control && control !== img) return null;
+  const { width, height } = img.getBoundingClientRect();
+  if (width < MIN_SHOT_PX || height < MIN_SHOT_PX || !img.complete || !img.naturalWidth) return null;
+  return img.currentSrc || img.src ? img : null;
+}
+
+function imageShot(img: ImageElement): Shot {
+  const src = img.currentSrc || img.src;
+  return { key: "src:" + src, label: img.getAttribute("aria-label") || img.getAttribute("alt") || "Image", src };
+}
+
+/** Every screenshot the chat holding `node` has on the page now, in reading order, each once. */
+export function chatShots(node: unknown): Shot[] {
+  if (!isWeb || !node) return [];
+  const scroller = (node as DomElement).closest(CHAT_SCROLLER);
+  if (!scroller) return [];
+  const shots = new Map<string, Shot>();
+  for (const element of Array.from(scroller.querySelectorAll(`img, [${SHOT_PATH}]`))) {
+    const path = element.getAttribute(SHOT_PATH);
+    const shot = path
+      ? { key: "path:" + path, label: "Show screenshot " + path, path, cwd: element.getAttribute(SHOT_CWD) ?? "" }
+      : chatImage(element) && imageShot(element as ImageElement);
+    if (shot && !shots.has(shot.key)) shots.set(shot.key, shot);
+  }
+  return [...shots.values()];
+}
+
+/** A container for the viewer, outside Paseo's own layout. Web only. */
+export function createLayer(): { node: unknown; remove(): void } | null {
+  if (!isWeb) return null;
+  const node = document.createElement("div");
+  node.setAttribute(LAYER_ATTRIBUTE, "");
+  document.body.appendChild(node);
+  return { node, remove: () => node.remove() };
+}
+
+/**
+ * One click handler for every screenshot in the chat. It runs before Paseo's own, which would open
+ * its own viewer, and leaves links, buttons and a text selection alone. Web only; returns the cleanup.
+ */
+export function installShotClicks(
+  open: (shots: Shot[], index: number, anchor: unknown) => boolean,
+): () => void {
+  if (!isWeb) return () => {};
+  const launch = (img: ImageElement, event: KeyEvent) => {
+    const shot = imageShot(img);
+    const shots = chatShots(img);
+    // When the viewer cannot open, the click stays Paseo's.
+    if (!open(shots, Math.max(0, shots.findIndex((one) => one.key === shot.key)), img)) return;
+    event.preventDefault();
+    event.stopPropagation?.();
+    event.stopImmediatePropagation?.();
+  };
+  const plain = (event: KeyEvent) => !(event.ctrlKey || event.metaKey || event.altKey || event.shiftKey);
+  const onClick = (event: ClickEvent) => {
+    if (event.defaultPrevented || event.button !== 0 || !plain(event)) return;
+    const img = chatImage(event.target);
+    if (!img) return;
+    // Letting go of a text selection on top of an image is not a click on it.
+    const selection = getSelection();
+    if (selection && !selection.isCollapsed && selection.toString()) return;
+    launch(img, event);
+  };
+  // Paseo's images take the keyboard too, as buttons.
+  const onKey = (event: KeyEvent) => {
+    if ((event.key !== "Enter" && event.key !== " ") || !plain(event)) return;
+    const img = chatImage(event.target);
+    if (img && img === event.target) launch(img, event);
+  };
+  document.addEventListener("click", onClick, true);
+  document.addEventListener("keydown", onKey, true);
+  return () => {
+    document.removeEventListener("click", onClick, true);
+    document.removeEventListener("keydown", onKey, true);
+  };
 }

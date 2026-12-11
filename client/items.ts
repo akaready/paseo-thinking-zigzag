@@ -132,6 +132,22 @@ const IMAGE_FILE = /\.(png|jpe?g|gif|webp)\b/i;
 const IMAGE_TOKEN = /[^\s'"`]+\.(png|jpe?g|gif|webp)\b/i;
 const CAPTURE = /\bscreencapture\b|\.screenshot\(|\bshot\.(m?js|ts|py)\b/i;
 
+/** The folder a command moves into first (`cd dir && ...`), or "" when it stays where it started. */
+function shellDir(command: string): string {
+  const match = /(?:^|[;&|(]\s*|\n\s*)cd\s+(?:"([^"]+)"|'([^']+)'|([^\s;&|)]+))/.exec(command);
+  const dir = match ? (match[1] ?? match[2] ?? match[3] ?? "") : "";
+  // `~` and variables are the shell's to expand; the daemon cannot, so leave them to the search.
+  return dir.startsWith("~") || dir.includes("$") || dir === "-" ? "" : dir;
+}
+
+/** The image a shell command names, made relative to where the command ran when it moved first. */
+function shellImagePath(command: string): string {
+  const token = IMAGE_TOKEN.exec(command)?.[0] ?? "";
+  const dir = shellDir(command);
+  if (!token || !dir || token.startsWith("/") || token.startsWith("~")) return token;
+  return dir.replace(/\/+$/, "") + "/" + token;
+}
+
 /**
  * A tool call that opens an image or captures the screen. Shell commands count only when they
  * name an image file or run a capture, not when they merely search for the word.
@@ -168,7 +184,7 @@ export function toolData(call: ToolCall, phase: Phase): ItemData | null {
   const named = "filePath" in detail && typeof detail.filePath === "string" ? detail.filePath : "";
   // A shell capture names its image in the command, which is where the panel finds it.
   const path =
-    named || (detail.type === "shell" ? (IMAGE_TOKEN.exec(detail.command)?.[0] ?? "") : "");
+    named || (detail.type === "shell" ? shellImagePath(detail.command) : "");
   const diff = detail.type === "edit" ? (detail.unifiedDiff ?? detail.newString ?? "") : "";
   return {
     kind: "tool",

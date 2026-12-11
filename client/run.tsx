@@ -14,10 +14,12 @@ import { useQuery } from "@tanstack/react-query";
 import { Animated, Easing, Platform, Pressable, Text, View } from "react-native";
 import type { ItemData } from "./items";
 import { fetchTurn, itemKey, stretchOf, turnsOf, useAgentTimeline } from "./turn";
+import { LightboxHost } from "./lightbox";
 import {
   Panel,
   summaryPartColor,
   summaryParts,
+  useMissingShots,
   usePrefs,
   type Category,
   type FocusRequest,
@@ -57,50 +59,9 @@ const PEAK = 6;
 const PEAK_STEP = PEAK * Math.SQRT2;
 const ZIGZAG_HEIGHT = PEAK_STEP / 2 + 2;
 
-// Agents usually end a message by saying what they will do next, so the last sentence of the
-// message before a stretch of work names it best.
-function headingFrom(prose: string) {
-  const plain = prose
-    .replace(/!\[[^\]]*\]\([^)]*\)/g, "")
-    .replace(/\[([^\]]*)\]\([^)]*\)/g, "$1")
-    .replace(/[*_`#>]+/g, "")
-    .replace(/\s+/g, " ")
-    .trim();
-  const sentences = plain.split(/(?<=[.!?:])\s+(?=[A-Z0-9"'(])/);
-  return sentences[sentences.length - 1] ?? plain;
-}
-
-function sectionize(steps: Step<ItemData>[]) {
-  const sections: Section[] = [];
-  let blocks: Extract<Step<ItemData>, { prose: string }>[] = [];
-  let current: Section | null = null;
-  const open = () => {
-    const last = blocks[blocks.length - 1];
-    current = {
-      heading: last ? headingFrom(last.prose) : "",
-      message: blocks
-        .filter((block) => !block.shown)
-        .map((block) => block.prose)
-        .join("\n\n"),
-      items: [],
-    };
-    sections.push(current);
-    blocks = [];
-    return current;
-  };
-  for (const step of steps) {
-    if ("prose" in step) {
-      // A message that is only an image does not start a new section.
-      if (!headingFrom(step.prose)) continue;
-      current = null;
-      blocks.push(step);
-      continue;
-    }
-    (current ?? open()).items.push(step.item);
-  }
-  // A folded message with no work after it still belongs in the thread.
-  if (blocks.some((block) => !block.shown)) open();
-  return sections;
+// One section for the whole turn: messages stay in the chat, so none of them is folded in here.
+function sectionize(steps: Step<ItemData>[]): Section[] {
+  return steps.length ? [{ heading: "This turn", items: steps.map((step) => step.item) }] : [];
 }
 
 type Styles = ReturnType<typeof createStyles>;
@@ -122,8 +83,8 @@ function nativeSteps(
 }
 
 // Every thought and tool call is its own timeline row. Rows stay empty and take no space, except
-// the first row of each turn, which draws the whole turn as one line. Off the web, where messages
-// stay in the chat, the first row of each stretch between messages draws that stretch.
+// the first row of each turn, which draws the whole turn as one line. Messages always stay in the
+// chat. Off the web, the first row of each stretch between messages draws that stretch.
 export function ItemRow({ agentId, item, timestamp, theme, layout }: PluginTimelineItemProps<ItemData>) {
   const rowRef = useRef<View>(null);
   // undefined until measured; null off the web.
@@ -131,9 +92,8 @@ export function ItemRow({ agentId, item, timestamp, theme, layout }: PluginTimel
   const runKey = useRef("");
   const dataKey = JSON.stringify(item.data);
   const at = timestamp.getTime();
-  // The agent's timeline says where its turns end, and which messages later ones supersede.
-  // Those fold before Paseo shows them, so scrolling through history does not show each one and
-  // then collapse it. Off the web it also stands in for the page a row cannot see.
+  // The agent's timeline says where its turns end. Off the web it also stands in for the page a
+  // row cannot see.
   const paseo = usePaseo();
   const timeline = useAgentTimeline(paseo, agentId);
   const mountedAt = useRef(Date.now());
@@ -165,7 +125,8 @@ export function ItemRow({ agentId, item, timestamp, theme, layout }: PluginTimel
       : [];
   return (
     <View ref={rowRef} testID={ITEM_ROW_TEST_ID}>
-      {steps.some((step) => "item" in step) ? (
+      <LightboxHost />
+      {steps.length ? (
         <RunLine
           agentId={agentId}
           steps={steps}
@@ -199,7 +160,7 @@ function RunLine({
   const partId = useId().replace(/[^a-zA-Z0-9_-]/g, "");
   // A turn that starts above what the chat has loaded is read whole from the agent's timeline.
   const paseo = usePaseo();
-  const anchor = loaded.flatMap((step) => ("item" in step ? [step.item] : [])).at(-1)!;
+  const anchor = loaded.at(-1)!.item;
   const fetched = useQuery({
     queryKey: ["thinking-zigzag", "turn", agentId, anchor.kind, anchor.callId || anchor.body],
     queryFn: () => fetchTurn(paseo, agentId, anchor),
@@ -209,9 +170,10 @@ function RunLine({
   const whole = loadedPartial && fetched.data?.length ? fetched.data : null;
   const steps = whole ?? loaded;
   const partial = loadedPartial && !whole;
-  const items = steps.flatMap((step) => ("item" in step ? [step.item] : []));
+  const items = steps.map((step) => step.item);
   const sections = sectionize(steps);
-  const parts = summaryParts(sections);
+  const missingShots = useMissingShots(agentId, sections);
+  const parts = summaryParts(sections, missingShots);
   const failed = items.filter((item) => item.failed).length;
   const running = items.some((item) => item.phase === "streaming");
   const summary = parts.map((part) => part.text).join(" · ") + (failed ? " · " + failed + " failed" : "");

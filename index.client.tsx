@@ -1,10 +1,13 @@
 import type { PluginClientContext } from "@getpaseo/plugin/client";
 import { ITEM_KIND, itemSchema, thoughtItem, toolItem } from "./client/items";
 import { ItemRow } from "./client/run";
-import { installStyles } from "./client/web";
+import { closeLightbox, openLightbox, prepareLightbox } from "./client/lightbox";
+import { installShotClicks, installStyles } from "./client/web";
 
 export default function contribute(client: PluginClientContext) {
   const removeStyles = installStyles();
+  prepareLightbox();
+  const removeShotClicks = installShotClicks(openLightbox);
   client.addTimelineTransformer({
     id: "thoughts",
     query: { itemType: "reasoning" },
@@ -21,5 +24,9 @@ export default function contribute(client: PluginClientContext) {
     schema: itemSchema,
     Component: ItemRow,
   });
-  return removeStyles;
+  return () => {
+    removeShotClicks();
+    closeLightbox();
+    removeStyles();
+  };
 }

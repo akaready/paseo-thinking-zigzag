@@ -12,5 +12,6 @@ export const readScreenshot = defineRpc({
     /** Longest edge to scale the image to, for thumbnails. Full size when omitted. */
     maxEdge: z.number().int().positive().optional(),
   }),
-  output: z.object({ mime: z.string(), base64: z.string() }),
+  /** `missing` is set, with empty `mime` and `base64`, when no file exists at the path. */
+  output: z.object({ mime: z.string(), base64: z.string(), missing: z.boolean().optional() }),
 });
