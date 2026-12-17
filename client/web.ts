@@ -94,9 +94,19 @@ declare class MutationObserver {
   disconnect(): void;
 }
 declare function requestAnimationFrame(callback: () => void): number;
+interface MouseMove {
+  clientX: number;
+  clientY: number;
+  button?: number;
+  preventDefault(): void;
+}
 declare const window: {
-  addEventListener(type: "keydown", listener: (event: KeyEvent) => void): void;
-  removeEventListener(type: "keydown", listener: (event: KeyEvent) => void): void;
+  addEventListener(type: "keydown" | "keyup", listener: (event: KeyEvent) => void): void;
+  removeEventListener(type: "keydown" | "keyup", listener: (event: KeyEvent) => void): void;
+  addEventListener(type: "mousedown" | "mousemove" | "mouseup", listener: (event: MouseMove) => void): void;
+  removeEventListener(type: "mousedown" | "mousemove" | "mouseup", listener: (event: MouseMove) => void): void;
+  addEventListener(type: "blur", listener: () => void): void;
+  removeEventListener(type: "blur", listener: () => void): void;
 };
 declare function getComputedStyle(element: DomElement): {
   backgroundColor: string;
@@ -756,14 +766,17 @@ export function holdChatScroll(node: unknown): (closeMs: number) => void {
   };
 }
 
+const ZOOM_KEYS = ["+", "=", "-", "_", "0"];
 const LIGHTBOX_KEYS = ["ArrowLeft", "ArrowRight", "Escape", "+", "=", "-", "_", "0"];
 
 /** Calls `handler` with each lightbox key pressed while the window has focus. Web only; returns the cleanup. */
 export function onKeys(handler: (key: string) => void): () => void {
   if (!isWeb) return () => {};
   const listener = (event: KeyEvent) => {
-    // Browser shortcuts such as Cmd+Plus keep working.
-    if (event.ctrlKey || event.metaKey || event.altKey) return;
+    if (event.altKey) return;
+    // Cmd or Ctrl with + - 0 zooms the image instead of the page; other shortcuts keep working.
+    const command = event.ctrlKey || event.metaKey;
+    if (command && !ZOOM_KEYS.includes(event.key)) return;
     if (LIGHTBOX_KEYS.includes(event.key)) {
       event.preventDefault();
       handler(event.key);
@@ -771,6 +784,58 @@ export function onKeys(handler: (key: string) => void): () => void {
   };
   window.addEventListener("keydown", listener);
   return () => window.removeEventListener("keydown", listener);
+}
+
+/**
+ * Holding Space turns a drag into a pan, like a design tool. `onHeld` reports whether Space is down,
+ * and `pan` gets each drag step's movement. Web only; returns the cleanup.
+ */
+export function onSpacePan(onHeld: (held: boolean) => void, pan: (dx: number, dy: number) => void): () => void {
+  if (!isWeb) return () => {};
+  let held = false;
+  let last: { x: number; y: number } | null = null;
+  const set = (value: boolean) => {
+    if (held === value) return;
+    held = value;
+    if (!value) last = null;
+    onHeld(value);
+  };
+  const down = (event: KeyEvent) => {
+    if (event.key !== " ") return;
+    event.preventDefault();
+    set(true);
+  };
+  const up = (event: KeyEvent) => {
+    if (event.key === " ") set(false);
+  };
+  const press = (event: MouseMove) => {
+    if (!held) return;
+    event.preventDefault();
+    last = { x: event.clientX, y: event.clientY };
+  };
+  const move = (event: MouseMove) => {
+    if (!held || !last) return;
+    pan(event.clientX - last.x, event.clientY - last.y);
+    last = { x: event.clientX, y: event.clientY };
+  };
+  const release = () => {
+    last = null;
+  };
+  const lost = () => set(false);
+  window.addEventListener("keydown", down);
+  window.addEventListener("keyup", up);
+  window.addEventListener("mousedown", press);
+  window.addEventListener("mousemove", move);
+  window.addEventListener("mouseup", release);
+  window.addEventListener("blur", lost);
+  return () => {
+    window.removeEventListener("keydown", down);
+    window.removeEventListener("keyup", up);
+    window.removeEventListener("mousedown", press);
+    window.removeEventListener("mousemove", move);
+    window.removeEventListener("mouseup", release);
+    window.removeEventListener("blur", lost);
+  };
 }
 
 // A disabled button cannot take focus, so it is not a stop.

@@ -1,7 +1,7 @@
 {
   "name": "thinking-zigzag",
   "private": true,
-  "version": "0.2.10",
+  "version": "0.2.11",
   "description": "Folds each agent turn's thinking and tool calls into one expandable summary line in Paseo's chat",
   "license": "SEE LICENSE IN LICENSE",
   "repository": {

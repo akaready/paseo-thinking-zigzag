@@ -222,7 +222,7 @@ export function summaryParts(
   for (const section of sections) {
     for (const item of visibleItems(section.items)) {
       counts.set(item.category, (counts.get(item.category) ?? 0) + 1);
-      if (item.screenshot && !missing.has(item.path)) shots += 1;
+      if (item.screenshot && item.path && !missing.has(item.path)) shots += 1;
     }
   }
   const parts: { kind: SummaryKind; text: string }[] = TYPE_ORDER.flatMap((kind) => {
@@ -239,7 +239,7 @@ function countsText(items: ItemData[], missing: ReadonlySet<string>) {
   let shots = 0;
   for (const item of visibleItems(items)) {
     counts.set(item.category, (counts.get(item.category) ?? 0) + 1);
-    if (item.screenshot && !missing.has(item.path)) shots += 1;
+    if (item.screenshot && item.path && !missing.has(item.path)) shots += 1;
   }
   const parts = TYPE_ORDER.flatMap((kind) => {
     const count = counts.get(kind);
@@ -1197,7 +1197,7 @@ function shotQuery(
     retry: 4,
     retryDelay: (attempt: number) => Math.min(500 * 2 ** attempt, 4000),
     refetchInterval: (query: { state: { data?: { missing?: boolean }; dataUpdateCount: number } }) =>
-      query.state.data?.missing && query.state.dataUpdateCount < 6 ? 3000 : (false as const),
+      query.state.data?.missing && query.state.dataUpdateCount < 40 ? 3000 : (false as const),
   };
 }
 

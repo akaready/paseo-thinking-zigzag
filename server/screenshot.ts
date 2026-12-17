@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { readdir, readFile, mkdtemp, rm, stat } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { extname, isAbsolute, join, resolve } from "node:path";
 import { promisify } from "node:util";
 import type { RpcInput } from "@getpaseo/plugin";
@@ -82,7 +82,8 @@ async function locate(cwd: string, path: string): Promise<string> {
 export async function readScreenshotFile({ cwd, path, maxEdge }: RpcInput<typeof readScreenshot>) {
   const mime = MIME[extname(path).toLowerCase()];
   if (!mime) throw new Error("Not an image: " + path);
-  const file = isAbsolute(path) ? path : await locate(cwd, path);
+  const home = path === "~" || path.startsWith("~/") ? join(homedir(), path.slice(1)) : path;
+  const file = isAbsolute(home) ? home : await locate(cwd, home);
   const info = await stat(file).catch((error: NodeJS.ErrnoException) => {
     if (error.code === "ENOENT" || error.code === "ENOTDIR") return null;
     throw error;
@@ -90,7 +91,6 @@ export async function readScreenshotFile({ cwd, path, maxEdge }: RpcInput<typeof
   // A path named in a command may never have been written, which is an answer, not a failure.
   if (!info) return { mime: "", base64: "", missing: true };
   if (!info.isFile()) throw new Error("Not a file: " + file);
-  if (info.size > MAX_SCREENSHOT_BYTES) throw new Error("Larger than 8 MB: " + file);
   if (maxEdge && process.platform === "darwin") {
     try {
       return await thumbnail(file, maxEdge, info.mtimeMs, info.size);
@@ -98,5 +98,6 @@ export async function readScreenshotFile({ cwd, path, maxEdge }: RpcInput<typeof
       // Fall through to the full image when sips cannot read it.
     }
   }
+  if (info.size > MAX_SCREENSHOT_BYTES) throw new Error("Larger than 8 MB: " + file);
   return { mime, base64: (await readFile(file)).toString("base64") };
 }

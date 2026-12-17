@@ -3,7 +3,7 @@ import { useRpc } from "@getpaseo/plugin/client";
 import { useEffect, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import { Image, Platform, Pressable, ScrollView, Text, View } from "react-native";
 import { readScreenshot } from "../shared/screenshot";
-import { chatColumn, chatShots, createLayer, onKeys, trapFocus, watchChat, type Shot } from "./web";
+import { chatColumn, chatShots, createLayer, onKeys, onSpacePan, trapFocus, watchChat, type Shot } from "./web";
 
 const ZOOM_STEP = 1.5;
 const ZOOM_MAX = 6;
@@ -117,6 +117,10 @@ function Lightbox({
   const [zoom, setZoom] = useState(1);
   const [stage, setStage] = useState({ width: 0, height: 0 });
   const dialogRef = useRef<View>(null);
+  const [panning, setPanning] = useState(false);
+  const vertical = useRef<ScrollView>(null);
+  const horizontal = useRef<ScrollView>(null);
+  const offset = useRef({ x: 0, y: 0 });
   const shot = shots[index]!;
   const showShot = (to: number) => {
     if (!shots[to]) return;
@@ -137,6 +141,16 @@ function Lightbox({
         showShot(index + (key === "ArrowLeft" ? -1 : key === "ArrowRight" ? 1 : 0));
       }),
     [index],
+  );
+  // Hold Space and drag to move around a zoomed image.
+  useEffect(
+    () =>
+      onSpacePan(setPanning, (dx, dy) => {
+        offset.current = { x: Math.max(0, offset.current.x - dx), y: Math.max(0, offset.current.y - dy) };
+        horizontal.current?.scrollTo({ x: offset.current.x, animated: false });
+        vertical.current?.scrollTo({ y: offset.current.y, animated: false });
+      }),
+    [],
   );
   // Focus moves into the viewer when it opens and goes back to where it was when it closes.
   useEffect(() => {
@@ -175,9 +189,22 @@ function Lightbox({
           onLayout={(event) => setStage({ width: event.nativeEvent.layout.width, height: event.nativeEvent.layout.height })}
         >
           {fit.width && fit.height ? (
-            <ScrollView style={fit} contentContainerStyle={{ minHeight: fit.height }}>
-              <ScrollView horizontal style={fit} contentContainerStyle={{ minWidth: fit.width }}>
-                <LightboxImage shot={shot} read={read} size={{ width: fit.width * zoom, height: fit.height * zoom }} />
+            <ScrollView
+              ref={vertical}
+              style={[fit, panning ? styles.grab : null]}
+              contentContainerStyle={{ minHeight: fit.height, justifyContent: "center" }}
+              scrollEventThrottle={16}
+              onScroll={(event) => void (offset.current.y = event.nativeEvent.contentOffset.y)}
+            >
+              <ScrollView
+                ref={horizontal}
+                horizontal
+                style={{ width: fit.width, flexGrow: 0, flexShrink: 0 }}
+                contentContainerStyle={{ minWidth: fit.width, justifyContent: "center" }}
+                scrollEventThrottle={16}
+                onScroll={(event) => void (offset.current.x = event.nativeEvent.contentOffset.x)}
+              >
+                <LightboxImage shot={shot} read={read} stage={fit} zoom={zoom} />
               </ScrollView>
             </ScrollView>
           ) : null}
@@ -204,7 +231,18 @@ function Lightbox({
 }
 
 /** The screenshot at the viewer's size, which grows with the zoom. A file is read from the daemon. */
-function LightboxImage({ shot, read: readFile, size }: { shot: Shot; read: Reader; size: { width: number; height: number } }) {
+function LightboxImage({
+  shot,
+  read: readFile,
+  stage,
+  zoom,
+}: {
+  shot: Shot;
+  read: Reader;
+  stage: { width: number; height: number };
+  zoom: number;
+}) {
+  const [natural, setNatural] = useState<{ width: number; height: number } | null>(null);
   const [read, setRead] = useState<{ uri?: string; note: string; retry?: boolean }>({ note: "Loading" });
   const [attempt, setAttempt] = useState(0);
   const name = (shot.path ?? shot.label).split("/").pop() ?? shot.label;
@@ -225,6 +263,15 @@ function LightboxImage({ shot, read: readFile, size }: { shot: Shot; read: Reade
     };
   }, [shot.key, attempt]);
   const uri = shot.src ?? read.uri;
+  useEffect(() => {
+    setNatural(null);
+    if (uri) Image.getSize(uri, (width, height) => setNatural({ width, height }), () => {});
+  }, [uri]);
+  // The image fits the stage at 100%, keeping its shape, so zooming never adds blank margins.
+  const fitScale = natural ? Math.min(stage.width / natural.width, stage.height / natural.height) : 0;
+  const size = natural
+    ? { width: natural.width * fitScale * zoom, height: natural.height * fitScale * zoom }
+    : { width: stage.width, height: stage.height };
   if (!uri) {
     return (
       <View style={[styles.empty, size]}>
@@ -344,5 +391,6 @@ const styles = {
     fontVariant: ["tabular-nums" as const],
   },
   // The browser's focus outline sits outside the control, where it would be clipped; the ring shows focus instead.
+  grab: { cursor: "grab" } as object,
   noOutline: { outlineStyle: "none" } as object,
 };
